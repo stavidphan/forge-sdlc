@@ -1,0 +1,30 @@
+name: python
+display_name: Python (FastAPI / Pytest)
+detect:
+  files:
+    - pyproject.toml
+    - requirements.txt
+    - setup.py
+    - Pipfile
+  extensions:
+    - .py
+commands:
+  install: "pip install -r requirements.txt"
+  lint: "ruff check ."
+  typecheck: "mypy ."
+  test_unit: "pytest"
+  test_api: "pytest tests/api -v"
+official_ut:
+  framework: pytest + httpx/TestClient
+  spec_template: "profiles/python/ut-spec-template.md"
+  naming: "tests/api/test_<feature>_api.py"
+  required_cases:
+    - Happy path (200/201) with response schema validation
+    - Validation errors (400/422) with missing/invalid payloads
+    - Authentication & Authorization (401/403)
+    - State / DB persistence verification & edge cases (404/409)
+review_checklist:
+  - Check for SQL injection, command injection, and unsafe deserialization (pickle/yaml.load)
+  - Check async/blocking I/O pitfalls in FastAPI routes
+  - Check resource/memory bounds for large exports or file streams
+  - Verify proper exception handling and structured HTTP error responses

@@ -1,0 +1,35 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://forge-sdlc.local/schemas/config.schema.json",
+  "title": "Forge Config",
+  "type": "object",
+  "required": ["version", "tools", "profiles", "packs", "git_track", "policy"],
+  "properties": {
+    "version": { "type": "string", "minLength": 1 },
+    "tools": {
+      "type": "array",
+      "items": { "type": "string", "enum": ["antigravity", "copilot", "claude"] },
+      "minItems": 1
+    },
+    "profiles": {
+      "type": "array",
+      "items": { "type": "string", "enum": ["python", "vite", "java"] }
+    },
+    "packs": {
+      "type": "array",
+      "items": { "type": "string", "enum": ["core", "wiki", "change", "sdlc-ra-sd", "sdlc-exec"] }
+    },
+    "git_track": { "type": "boolean" },
+    "artifact_language": { "type": "string", "minLength": 2 },
+    "artifact_layout": { "type": "string", "enum": ["by-type", "by-domain", "by-sprint"] },
+    "policy": {
+      "type": "object",
+      "required": ["max_rework", "require_official_ut", "wiki_split_threshold_files"],
+      "properties": {
+        "max_rework": { "type": "integer", "minimum": 0 },
+        "require_official_ut": { "type": "boolean" },
+        "wiki_split_threshold_files": { "type": "integer", "minimum": 1 }
+      }
+    }
+  }
+}

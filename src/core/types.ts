@@ -1,0 +1,211 @@
+export type ToolTarget = 'antigravity' | 'copilot' | 'claude';
+export type SkillPack = 'core' | 'wiki' | 'change' | 'sdlc-ra-sd' | 'sdlc-exec';
+export type ProfileName = 'python' | 'vite' | 'java';
+
+export type ArtifactType = 'prd' | 'req' | 'sd' | 'adr' | 'td';
+export type ArtifactStatus = 'draft' | 'in_review' | 'approved' | 'superseded' | 'deprecated';
+
+export type WikiPageType =
+  | 'overview'
+  | 'architecture'
+  | 'module'
+  | 'workflow'
+  | 'runbook'
+  | 'glossary';
+
+export type ChangeStatus =
+  | 'CREATED'
+  | 'RA_DRAFT'
+  | 'RA_APPROVED'
+  | 'SD_DRAFT'
+  | 'SD_APPROVED'
+  | 'EXECUTING'
+  | 'REVIEWING'
+  | 'REWORK'
+  | 'OFFICIAL_UT'
+  | 'PR_READY'
+  | 'WIKI_SYNCED'
+  | 'DONE'
+  | 'ESCALATED';
+
+export interface ForgeConfig {
+  version: string;
+  tools: ToolTarget[];
+  profiles: ProfileName[];
+  profile_roots?: Partial<Record<ProfileName, string>>;
+  packs: SkillPack[];
+  git_track: boolean;
+  artifact_language: string;
+  artifact_layout: 'by-type' | 'by-domain' | 'by-sprint';
+  policy: {
+    max_rework: number;
+    require_official_ut: boolean;
+    wiki_split_threshold_files: number;
+  };
+}
+
+export interface AcceptanceCriterion {
+  id: string;
+  statement: string;
+}
+
+export interface ArtifactLinks {
+  derived_from?: string[];
+  implements?: string[];
+  verifies?: string[];
+}
+
+export interface ArtifactFrontmatter {
+  id: string;
+  type: ArtifactType;
+  title: string;
+  version: number;
+  status: ArtifactStatus;
+  change_id: string;
+  owner?: string | null;
+  approved_by?: string | null;
+  approved_at?: string | null;
+  content_hash?: string | null;
+  supersedes?: string | null;
+  amended_by?: string[];
+  links?: ArtifactLinks;
+  acceptance_criteria?: AcceptanceCriterion[];
+}
+
+export interface RegistryEntry {
+  id: string;
+  version: number;
+  type: ArtifactType;
+  path: string;
+  status: ArtifactStatus;
+  change_id: string;
+  content_hash: string;
+  approved_by: string;
+  approved_at: string;
+  supersedes?: string | null;
+  links?: ArtifactLinks;
+}
+
+export interface Registry {
+  version: number;
+  artifacts: Record<string, RegistryEntry>;
+}
+
+export interface StateHistoryEntry {
+  from: ChangeStatus | null;
+  to: ChangeStatus;
+  at: string;
+  by: string;
+  note?: string;
+}
+
+export interface ChangeState {
+  change_id: string;
+  slug: string;
+  title: string;
+  status: ChangeStatus;
+  created_at: string;
+  updated_at: string;
+  supersedes: string[];
+  branch: string | null;
+  rework_count: number;
+  max_rework: number;
+  artifacts: {
+    ra: string[];
+    sd: string[];
+  };
+  baseline_path: string | null;
+  history: StateHistoryEntry[];
+}
+
+export interface BaselineArtifactRef {
+  key: string;
+  id: string;
+  version: number;
+  type: ArtifactType;
+  path: string;
+  content_hash: string;
+  approved_by: string;
+  approved_at: string;
+}
+
+export interface ExecutionBaseline {
+  change_id: string;
+  generated_at: string;
+  approved_by: string;
+  artifacts: BaselineArtifactRef[];
+}
+
+export interface WikiPageFrontmatter {
+  id: string;
+  type: WikiPageType;
+  title: string;
+  description: string;
+  scope?: string | null;
+  sources: string[];
+  generated: {
+    by: string;
+    at: string;
+    commit?: string | null;
+  };
+}
+
+export interface ModuleNode {
+  id: string;
+  name: string;
+  scope: string;
+  path: string;
+  wiki_page: string;
+  files: string[];
+  children: ModuleNode[];
+}
+
+export interface ModuleTree {
+  generated_at: string;
+  commit: string | null;
+  profiles: ProfileName[];
+  modules: ModuleNode[];
+}
+
+export interface ClaimEntry {
+  statement: string;
+  source: string;
+}
+
+export interface ClaimsSidecar {
+  page: string;
+  commit: string | null;
+  claims: ClaimEntry[];
+}
+
+export interface ManifestEntry {
+  path: string;
+  sha256: string;
+  managed: boolean;
+}
+
+export interface ForgeManifest {
+  version: string;
+  installed_at: string;
+  updated_at: string;
+  files: Record<string, ManifestEntry>;
+}
+
+export interface VerifyIssue {
+  key: string;
+  path: string;
+  reason: string;
+}
+
+export interface VerifyResult {
+  ok: boolean;
+  checked: number;
+  issues: VerifyIssue[];
+}
+
+export interface GateCheckResult {
+  ok: boolean;
+  stage: 'sd' | 'exec' | 'wiki';
+  change_id: string;
+  errors: string[];
+}

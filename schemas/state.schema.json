@@ -1,0 +1,46 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://forge-sdlc.local/schemas/state.schema.json",
+  "title": "Forge Change State",
+  "type": "object",
+  "required": ["change_id", "slug", "title", "status", "created_at", "updated_at", "rework_count", "max_rework", "artifacts", "history"],
+  "properties": {
+    "change_id": { "type": "string", "pattern": "^CHG-[0-9]{4,}$" },
+    "slug": { "type": "string", "minLength": 1 },
+    "title": { "type": "string", "minLength": 1 },
+    "status": {
+      "type": "string",
+      "enum": [
+        "CREATED",
+        "RA_DRAFT",
+        "RA_APPROVED",
+        "SD_DRAFT",
+        "SD_APPROVED",
+        "EXECUTING",
+        "REVIEWING",
+        "REWORK",
+        "OFFICIAL_UT",
+        "PR_READY",
+        "WIKI_SYNCED",
+        "DONE",
+        "ESCALATED"
+      ]
+    },
+    "created_at": { "type": "string" },
+    "updated_at": { "type": "string" },
+    "supersedes": { "type": "array", "items": { "type": "string" } },
+    "branch": { "type": ["string", "null"] },
+    "rework_count": { "type": "integer", "minimum": 0 },
+    "max_rework": { "type": "integer", "minimum": 0 },
+    "artifacts": {
+      "type": "object",
+      "required": ["ra", "sd"],
+      "properties": {
+        "ra": { "type": "array", "items": { "type": "string" } },
+        "sd": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "baseline_path": { "type": ["string", "null"] },
+    "history": { "type": "array" }
+  }
+}

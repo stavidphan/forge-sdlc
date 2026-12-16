@@ -1,0 +1,28 @@
+name: Forge SDLC Verify
+on:
+  pull_request:
+  push:
+    branches: [main, master]
+
+jobs:
+  forge-verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Verify approved artifacts immutability
+        run: |
+          if [ -f ".forge/registry.yaml" ]; then
+            npx --yes forge-sdlc verify
+          else
+            echo "No .forge/registry.yaml tracked; skipping verify."
+          fi
+      - name: Lint living wiki
+        run: |
+          if [ -d "wiki/current" ]; then
+            npx --yes forge-sdlc wiki lint
+          else
+            echo "No wiki/current/ directory tracked; skipping wiki lint."
+          fi

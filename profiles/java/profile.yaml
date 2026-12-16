@@ -1,0 +1,36 @@
+name: java
+display_name: Java (Spring Boot / Maven / Gradle)
+detect:
+  files:
+    - pom.xml
+    - build.gradle
+    - build.gradle.kts
+  extensions:
+    - .java
+commands:
+  # Maven (default when pom.xml is present)
+  install: "mvn dependency:resolve"
+  lint: "mvn checkstyle:check"
+  build: "mvn -DskipTests compile"
+  test_unit: "mvn test"
+  test_api: "mvn test -Dtest=*ApiTest,*ControllerTest"
+  gradle:
+    install: "./gradlew dependencies"
+    lint: "./gradlew check"
+    build: "./gradlew compileJava"
+    test_unit: "./gradlew test"
+    test_api: "./gradlew test --tests '*ApiTest'"
+official_ut:
+  framework: JUnit 5 + Spring Boot MockMvc / WebMvcTest
+  spec_template: "profiles/java/ut-spec-template.md"
+  naming: "src/test/java/**/api/<Feature>ApiTest.java"
+  required_cases:
+    - Happy path (200/201) with JSONPath response contract assertions
+    - Bean Validation errors (400) with invalid DTO fields
+    - Spring Security authn/authz (401/403)
+    - Transactional / repository persistence and 404/409 conflict handling
+review_checklist:
+  - Check JPA N+1 queries and missing @Transactional boundaries
+  - Check SQL/JPQL injection and insecure deserialization
+  - Check null-safety, Optional misuse, and proper ControllerAdvice error mapping
+  - Verify DTO separation (never expose JPA entities directly in controllers)

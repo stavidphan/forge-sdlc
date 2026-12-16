@@ -1,0 +1,32 @@
+name: vite
+display_name: Vite (React / Vue / TypeScript)
+detect:
+  files:
+    - vite.config.ts
+    - vite.config.js
+    - vite.config.mjs
+  extensions:
+    - .ts
+    - .tsx
+    - .jsx
+    - .vue
+commands:
+  install: "npm install"
+  lint: "npm run lint"
+  typecheck: "npx tsc --noEmit"
+  build: "npm run build"
+  test_unit: "npx vitest run"
+  test_api: "npx vitest run tests/integration"
+official_ut:
+  framework: Vitest + Testing Library / Playwright
+  spec_template: "profiles/vite/ut-spec-template.md"
+  naming: "src/**/__tests__/<feature>.integration.test.tsx"
+  required_cases:
+    - Happy path UI flow with mocked/real API contract verification
+    - Loading, empty, and error state rendering (400/401/500)
+    - Input validation and user interaction edge cases
+review_checklist:
+  - Check XSS risks (dangerouslySetInnerHTML, unescaped URLs)
+  - Check API contract alignment with backend SD-xxx schemas
+  - Verify strict TypeScript types (avoid untyped any)
+  - Check memory leaks in effects/subscriptions and proper cleanup
