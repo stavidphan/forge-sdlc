@@ -13,8 +13,12 @@ export type WikiPageType =
   | 'runbook'
   | 'glossary';
 
+export type ChangeFlow = 'full' | 'fast';
+
 export type ChangeStatus =
   | 'CREATED'
+  | 'LIGHT_DRAFT'
+  | 'LIGHT_APPROVED'
   | 'RA_DRAFT'
   | 'RA_APPROVED'
   | 'SD_DRAFT'
@@ -103,6 +107,8 @@ export interface ChangeState {
   change_id: string;
   slug: string;
   title: string;
+  flow?: ChangeFlow;
+  change_type?: string;
   status: ChangeStatus;
   created_at: string;
   updated_at: string;
@@ -122,7 +128,7 @@ export interface BaselineArtifactRef {
   key: string;
   id: string;
   version: number;
-  type: ArtifactType;
+  type: ArtifactType | 'light';
   path: string;
   content_hash: string;
   approved_by: string;
@@ -131,6 +137,7 @@ export interface BaselineArtifactRef {
 
 export interface ExecutionBaseline {
   change_id: string;
+  flow?: ChangeFlow;
   generated_at: string;
   approved_by: string;
   artifacts: BaselineArtifactRef[];

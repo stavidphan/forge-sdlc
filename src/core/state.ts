@@ -5,6 +5,7 @@ import type {
   ArtifactFrontmatter,
   ArtifactType,
   BaselineArtifactRef,
+  ChangeFlow,
   ChangeState,
   ChangeStatus,
   ExecutionBaseline,
@@ -23,7 +24,7 @@ import {
 } from './paths.js';
 import { readConfig, detectGitUser } from './config.js';
 import { parseFrontmatter, serializeFrontmatter } from './frontmatter.js';
-import { computeArtifactHash } from './hash.js';
+import { computeArtifactHash, normalizeMarkdownBody, sha256 } from './hash.js';
 import { validateArtifactFrontmatter, validateStateData } from './schema.js';
 import {
   lockArtifactFile,
@@ -34,7 +35,9 @@ import {
 } from './registry.js';
 
 export const ALLOWED_TRANSITIONS: Record<ChangeStatus, ChangeStatus[]> = {
-  CREATED: ['RA_DRAFT'],
+  CREATED: ['RA_DRAFT', 'LIGHT_DRAFT'],
+  LIGHT_DRAFT: ['LIGHT_APPROVED'],
+  LIGHT_APPROVED: ['EXECUTING'],
   RA_DRAFT: ['RA_APPROVED'],
   RA_APPROVED: ['SD_DRAFT'],
   SD_DRAFT: ['SD_APPROVED'],
@@ -51,6 +54,8 @@ export const ALLOWED_TRANSITIONS: Record<ChangeStatus, ChangeStatus[]> = {
 
 const STAGE_ORDER: ChangeStatus[] = [
   'CREATED',
+  'LIGHT_DRAFT',
+  'LIGHT_APPROVED',
   'RA_DRAFT',
   'RA_APPROVED',
   'SD_DRAFT',
@@ -137,6 +142,7 @@ export interface CreateChangeOptions {
   title: string;
   supersedes?: string[];
   changeType?: string;
+  fast?: boolean;
   actor?: string;
   skipWikiCheck?: boolean;
 }
@@ -185,6 +191,21 @@ export function createChange(projectDir: string, opts: CreateChangeOptions): Cha
   }
 
   const resolvedSupersedes = resolveSupersedesKeys(projectDir, opts.supersedes ?? []);
+  const flow: ChangeFlow = opts.fast ? 'fast' : 'full';
+  const changeType = opts.changeType ?? 'feature';
+
+  if (flow === 'fast') {
+    if (changeType !== 'bugfix' && changeType !== 'refactor') {
+      throw new Error(
+        `Fast-track (--fast) is only allowed for 'bugfix' or 'refactor' changes (got '${changeType}').`,
+      );
+    }
+    if (resolvedSupersedes.length > 0) {
+      throw new Error(
+        `Fast-track (--fast) cannot be used with --supersedes. Changes modifying approved artifacts require the full flow.`,
+      );
+    }
+  }
 
   const changeId = nextChangeId(projectDir);
   const slug = slugify(opts.title);
@@ -196,6 +217,8 @@ export function createChange(projectDir: string, opts: CreateChangeOptions): Cha
     change_id: changeId,
     slug,
     title: opts.title,
+    flow,
+    change_type: changeType,
     status: 'CREATED',
     created_at: now,
     updated_at: now,
@@ -212,11 +235,12 @@ export function createChange(projectDir: string, opts: CreateChangeOptions): Cha
 
   const changeDir = path.join(getWikiChangesDir(projectDir), `${changeId}-${slug}`);
   fs.mkdirSync(changeDir, { recursive: true });
-  const changeMd = [
+  const changeMdLines = [
     '---',
     `change_id: ${changeId}`,
     `title: ${JSON.stringify(opts.title)}`,
-    `change_type: ${opts.changeType ?? 'feature'}`,
+    `change_type: ${changeType}`,
+    `flow: ${flow}`,
     `status: CREATED`,
     `created_at: ${now}`,
     `created_by: ${JSON.stringify(actor)}`,
@@ -232,13 +256,26 @@ export function createChange(projectDir: string, opts: CreateChangeOptions): Cha
     '- **Before:** _Current behavior_',
     '- **After:** _Expected behavior after this change_',
     '',
-    '## Impact & Affected Artifacts',
-    resolvedSupersedes.length > 0
-      ? resolvedSupersedes.map((s) => `- Supersedes \`${s}\``).join('\n')
-      : '- New feature (no superseded artifacts)',
-    '',
-  ].join('\n');
-  fs.writeFileSync(path.join(changeDir, 'change.md'), changeMd, 'utf8');
+  ];
+  if (flow === 'fast') {
+    changeMdLines.push(
+      '## Scope',
+      '_List target files or modules (changes outside this scope require escalation to full flow)._',
+      '',
+      '## Repro / Test Plan',
+      '_Describe reproduction steps (for bugfix) or verification/test plan (for refactor)._',
+      '',
+    );
+  } else {
+    changeMdLines.push(
+      '## Impact & Affected Artifacts',
+      resolvedSupersedes.length > 0
+        ? resolvedSupersedes.map((s) => `- Supersedes \`${s}\``).join('\n')
+        : '- New feature (no superseded artifacts)',
+      '',
+    );
+  }
+  fs.writeFileSync(path.join(changeDir, 'change.md'), changeMdLines.join('\n'), 'utf8');
 
   return state;
 }
@@ -280,9 +317,16 @@ function assertReviewPassed(projectDir: string, changeId: string): void {
   }
 }
 
-function assertEvidenceReady(projectDir: string, changeId: string): void {
+function assertEvidenceReady(projectDir: string, state: ChangeState): void {
+  const changeId = state.change_id;
   const evidenceDir = path.join(getRunDir(projectDir, changeId), 'evidence');
-  const required = ['ut-spec.md', 'official-ut.log', 'summary.md'];
+  const flow = state.flow ?? 'full';
+  const required =
+    flow === 'fast'
+      ? state.change_type === 'bugfix'
+        ? ['official-ut.log', 'regression-proof.md', 'summary.md']
+        : ['official-ut.log', 'summary.md']
+      : ['ut-spec.md', 'official-ut.log', 'summary.md'];
   for (const file of required) {
     const full = path.join(evidenceDir, file);
     if (!fs.existsSync(full)) {
@@ -325,12 +369,29 @@ export function transitionChangeState(
     return state;
   }
 
-  if (!opts.internal && (target === 'RA_APPROVED' || target === 'SD_APPROVED')) {
+  if (
+    !opts.internal &&
+    (target === 'LIGHT_APPROVED' || target === 'RA_APPROVED' || target === 'SD_APPROVED')
+  ) {
+    const stageFlag =
+      target === 'LIGHT_APPROVED' ? 'light' : target === 'RA_APPROVED' ? 'ra' : 'sd';
     throw new Error(
-      `BLOCKED: Cannot manually transition to ${target}. Use 'forge approve --stage ${
-        target === 'RA_APPROVED' ? 'ra' : 'sd'
-      } --change ${changeId}' instead.`,
+      `BLOCKED: Cannot manually transition to ${target}. Use 'forge approve --stage ${stageFlag} --change ${changeId}' instead.`,
     );
+  }
+
+  const flow = state.flow ?? 'full';
+  if (!opts.internal) {
+    if (flow === 'fast' && (target === 'RA_DRAFT' || target === 'SD_DRAFT')) {
+      throw new Error(
+        `BLOCKED: Fast-track change ${changeId} cannot transition to ${target}. Run 'forge change upgrade ${changeId}' to switch to full flow.`,
+      );
+    }
+    if (flow === 'full' && target === 'LIGHT_DRAFT') {
+      throw new Error(
+        `BLOCKED: Full-flow change ${changeId} cannot transition to LIGHT_DRAFT.`,
+      );
+    }
   }
 
   const allowed = ALLOWED_TRANSITIONS[state.status] ?? [];
@@ -358,7 +419,7 @@ export function transitionChangeState(
   }
 
   if (target === 'PR_READY') {
-    assertEvidenceReady(projectDir, changeId);
+    assertEvidenceReady(projectDir, state);
     const verify = verifyAllApproved(projectDir);
     if (!verify.ok) {
       throw new Error(`BLOCKED: Approved artifact integrity check failed before PR_READY.`);
@@ -558,6 +619,150 @@ export function approveStage(
   });
 
   return { changeId, stage, lockedKeys, baselinePath: baselineRel };
+}
+
+export interface ApproveLightResult {
+  changeId: string;
+  stage: 'light';
+  baselinePath: string;
+  contentHash: string;
+}
+
+/**
+ * Validates change.md for a fast-track change, computes its SHA-256 hash,
+ * writes a light ExecutionBaseline, and transitions the change to LIGHT_APPROVED.
+ */
+export function approveLight(
+  projectDir: string,
+  changeId: string,
+  approver: string,
+): ApproveLightResult {
+  const state = readChangeState(projectDir, changeId);
+  if (!state) {
+    throw new Error(`Change not found: ${changeId}`);
+  }
+  if ((state.flow ?? 'full') !== 'fast') {
+    throw new Error(
+      `Cannot approve Light Gate for full-flow change ${changeId}. Use '--stage ra' or '--stage sd'.`,
+    );
+  }
+  if (state.status !== 'CREATED' && state.status !== 'LIGHT_DRAFT') {
+    throw new Error(
+      `Cannot approve Light Gate when change ${changeId} is in status '${state.status}'. Expected CREATED or LIGHT_DRAFT.`,
+    );
+  }
+
+  const changeDir = path.join(getWikiChangesDir(projectDir), `${changeId}-${state.slug}`);
+  const changeMdAbs = path.join(changeDir, 'change.md');
+  if (!fs.existsSync(changeMdAbs)) {
+    throw new Error(`change.md not found at ${toPosixPath(path.relative(projectDir, changeMdAbs))}.`);
+  }
+  const rawContent = fs.readFileSync(changeMdAbs, 'utf8');
+  const parsed = parseFrontmatter<Record<string, unknown>>(rawContent);
+  const rel = toPosixPath(path.relative(projectDir, changeMdAbs));
+
+  if (/_[A-Z][^_\n]{2,}_|_\s*(Describe|List|Current|Expected)[^_\n]*_|\b(TODO|TBD|FIXME)\b/.test(parsed.body)) {
+    throw new Error(
+      `Light Gate blocked: ${rel} still contains template placeholders. Fill in Motivation, Scope, and Repro / Test Plan first.`,
+    );
+  }
+  if (!/^##\s+Scope\b/m.test(parsed.body) || !/^##\s+Repro \/ Test Plan\b/m.test(parsed.body)) {
+    throw new Error(
+      `Light Gate blocked: ${rel} must contain '## Scope' and '## Repro / Test Plan' sections.`,
+    );
+  }
+
+  const contentHash = sha256(normalizeMarkdownBody(rawContent));
+  const now = new Date().toISOString();
+
+  if (state.status === 'CREATED') {
+    transitionChangeState(projectDir, changeId, 'LIGHT_DRAFT', {
+      actor: approver,
+      note: 'Auto-advanced on Light Gate approve',
+      internal: true,
+    });
+  }
+
+  const latest = readChangeState(projectDir, changeId)!;
+  const baseline: ExecutionBaseline = {
+    change_id: changeId,
+    flow: 'fast',
+    generated_at: now,
+    approved_by: approver,
+    artifacts: [
+      {
+        key: `${changeId}@v1`,
+        id: changeId,
+        version: 1,
+        type: 'light',
+        path: rel,
+        content_hash: contentHash,
+        approved_by: approver,
+        approved_at: now,
+      },
+    ],
+  };
+
+  const baselineAbs = path.join(changeDir, 'baseline.yaml');
+  writeFileAtomic(baselineAbs, YAML.stringify(baseline, { lineWidth: 0 }));
+  const baselineRel = toPosixPath(path.relative(projectDir, baselineAbs));
+
+  latest.baseline_path = baselineRel;
+  writeChangeState(projectDir, latest);
+  transitionChangeState(projectDir, changeId, 'LIGHT_APPROVED', {
+    actor: approver,
+    note: `Light baseline locked: ${baselineRel}`,
+    internal: true,
+  });
+
+  return { changeId, stage: 'light', baselinePath: baselineRel, contentHash };
+}
+
+/**
+ * Upgrades a fast-track change to full flow (flow='full', status='RA_DRAFT'),
+ * clearing any light baseline while preserving change_id and history.
+ */
+export function upgradeToFull(
+  projectDir: string,
+  changeId: string,
+  actor?: string,
+): ChangeState {
+  const state = readChangeState(projectDir, changeId);
+  if (!state) {
+    throw new Error(`Change not found: ${changeId}`);
+  }
+  if ((state.flow ?? 'full') !== 'fast') {
+    throw new Error(`Change ${changeId} is already using full flow.`);
+  }
+  const allowedFrom: ChangeStatus[] = ['CREATED', 'LIGHT_DRAFT', 'LIGHT_APPROVED', 'ESCALATED'];
+  if (!allowedFrom.includes(state.status)) {
+    throw new Error(
+      `Cannot upgrade ${changeId} from status '${state.status}'. Transition to ESCALATED first if execution has started.`,
+    );
+  }
+
+  if (state.baseline_path) {
+    const baselineAbs = path.join(projectDir, state.baseline_path);
+    if (fs.existsSync(baselineAbs)) {
+      fs.unlinkSync(baselineAbs);
+    }
+  }
+
+  const now = new Date().toISOString();
+  const by = actor ?? detectGitUser(projectDir) ?? 'unknown';
+  state.history.push({
+    from: state.status,
+    to: 'RA_DRAFT',
+    at: now,
+    by,
+    note: 'Upgraded from fast-track to full flow',
+  });
+  state.flow = 'full';
+  state.baseline_path = null;
+  state.status = 'RA_DRAFT';
+  state.updated_at = now;
+  writeChangeState(projectDir, state);
+  return state;
 }
 
 const ARTIFACT_SUBDIR: Record<ArtifactType, string> = {

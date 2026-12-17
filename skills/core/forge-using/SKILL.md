@@ -9,7 +9,7 @@ description: Use when starting any session or task in a repository that has a .f
 
 1. **Read `wiki/current/index.md` first** before scanning source files.
 2. **Never edit approved artifacts.** Any file under `wiki/artifacts/` listed as `status: approved` in `.forge/registry.yaml` is immutable. To change approved behavior, use `/forge-change` with `--supersedes`.
-3. **Never bypass CLI gates.** Before starting SD, execution, or wiki sync, run `forge check gate <stage> --change <CHG-ID>`. If exit code is non-zero, STOP immediately.
+3. **Never bypass CLI gates.** Before starting SD, execution, or wiki sync, run `forge check gate <stage> --change <CHG-ID>`. If exit code is non-zero, STOP immediately. Fast-track `bugfix`/`refactor` changes use the Light Gate (`forge approve --stage light`) instead of Gate 1/2.
 4. **Never claim completion without fresh command output.**
 
 ## Available Forge Skills

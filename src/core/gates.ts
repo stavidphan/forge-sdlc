@@ -4,6 +4,7 @@ import YAML from 'yaml';
 import type { ExecutionBaseline, GateCheckResult } from './types.js';
 import { hasPassedStage, readChangeState } from './state.js';
 import { readRegistry, verifyAllApproved } from './registry.js';
+import { normalizeMarkdownBody, sha256 } from './hash.js';
 
 export function checkGate(
   projectDir: string,
@@ -23,8 +24,15 @@ export function checkGate(
   }
 
   const registry = readRegistry(projectDir);
+  const flow = state.flow ?? 'full';
 
   if (stage === 'sd') {
+    if (flow === 'fast') {
+      errors.push(
+        `BLOCKED: Gate 'sd' is not applicable for fast-track change ${changeId}. Run 'forge approve --stage light --change ${changeId}' and 'forge check gate exec --change ${changeId}'.`,
+      );
+      return { ok: false, stage, change_id: changeId, errors };
+    }
     if (!hasPassedStage(state, 'RA_APPROVED')) {
       errors.push(
         `BLOCKED: Gate 1 (RA_APPROVED) not passed for ${changeId} (current status: ${state.status}). Run 'forge approve --stage ra --change ${changeId}' first.`,
@@ -44,6 +52,42 @@ export function checkGate(
   }
 
   if (stage === 'exec') {
+    if (flow === 'fast') {
+      if (!hasPassedStage(state, 'LIGHT_APPROVED')) {
+        errors.push(
+          `BLOCKED: Light Gate (LIGHT_APPROVED) not passed for ${changeId} (current status: ${state.status}). Run 'forge approve --stage light --change ${changeId}' first.`,
+        );
+      }
+      if (!state.baseline_path) {
+        errors.push(`BLOCKED: Missing Light Execution Baseline (baseline.yaml) for ${changeId}.`);
+      } else {
+        const baselineAbs = path.join(projectDir, state.baseline_path);
+        if (!fs.existsSync(baselineAbs)) {
+          errors.push(`BLOCKED: Baseline file not found at ${state.baseline_path}.`);
+        } else {
+          const baseline = YAML.parse(fs.readFileSync(baselineAbs, 'utf8')) as ExecutionBaseline;
+          const lightEntries = baseline.artifacts.filter((a) => a.type === 'light');
+          if (lightEntries.length !== 1 || baseline.artifacts.length !== 1) {
+            errors.push(`BLOCKED: Fast-track baseline must contain exactly one 'light' entry.`);
+          } else {
+            const ref = lightEntries[0];
+            const lightAbs = path.join(projectDir, ref.path);
+            if (!fs.existsSync(lightAbs)) {
+              errors.push(`BLOCKED: Light baseline file missing at ${ref.path}.`);
+            } else {
+              const currentHash = sha256(normalizeMarkdownBody(fs.readFileSync(lightAbs, 'utf8')));
+              if (currentHash !== ref.content_hash) {
+                errors.push(
+                  `BLOCKED: Light baseline ${ref.path} hash mismatch — change.md was modified after Light Gate approval.`,
+                );
+              }
+            }
+          }
+        }
+      }
+      return { ok: errors.length === 0, stage, change_id: changeId, errors };
+    }
+
     if (!hasPassedStage(state, 'SD_APPROVED')) {
       errors.push(
         `BLOCKED: Gate 2 (SD_APPROVED) not passed for ${changeId} (current status: ${state.status}). Run 'forge approve --stage sd --change ${changeId}' first.`,

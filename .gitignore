@@ -9,3 +9,4 @@ coverage/
 .forge/
 wiki/
 # forge:end
+.agents/

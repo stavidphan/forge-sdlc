@@ -13,12 +13,14 @@ import { initProject, installHooks, syncProject } from '../core/installer.js';
 import { detectGitUser, readConfig } from '../core/config.js';
 import { lockArtifactFile, readRegistry, verifyAllApproved } from '../core/registry.js';
 import {
+  approveLight,
   approveStage,
   createArtifactFromTemplate,
   createChange,
   listChangeStates,
   readChangeState,
   transitionChangeState,
+  upgradeToFull,
 } from '../core/state.js';
 import { checkGate } from '../core/gates.js';
 import {
@@ -189,18 +191,20 @@ program
 // ── approve ──────────────────────────────────────────────────────────────────
 program
   .command('approve')
-  .description('Approve & lock all artifacts for a gate stage (ra | sd) on a Change Record')
-  .requiredOption('--stage <stage>', 'Gate stage to approve (ra | sd)')
+  .description('Approve & lock all artifacts for a gate stage (ra | sd | light) on a Change Record')
+  .requiredOption('--stage <stage>', 'Gate stage to approve (ra | sd | light)')
   .requiredOption('--change <id>', 'Change ID (e.g., CHG-0001)')
   .option('--by <name>', 'Approver name (defaults to git config user.name)')
   .option('--yes', 'Confirm approval non-interactively', false)
   .option('--cwd <dir>', 'Target project directory', process.cwd())
   .action(async (opts) => {
     const stage = opts.stage as string;
-    if (stage !== 'ra' && stage !== 'sd') {
-      console.error(`Invalid stage "${stage}". Must be 'ra' or 'sd'.`);
+    if (stage !== 'ra' && stage !== 'sd' && stage !== 'light') {
+      console.error(`Invalid stage "${stage}". Must be 'ra', 'sd', or 'light'.`);
       process.exit(1);
     }
+    const stageLabel =
+      stage === 'light' ? 'Light Gate' : stage === 'ra' ? 'Gate 1 (RA)' : 'Gate 2 (SD)';
     if (!opts.yes) {
       if (!process.stdin.isTTY) {
         console.error(
@@ -210,9 +214,7 @@ program
       }
       const rl = readline.createInterface({ input, output });
       try {
-        const ans = (
-          await rl.question(`Lock Gate ${stage === 'ra' ? '1 (RA)' : '2 (SD)'} for ${opts.change}? [y/N]: `)
-        )
+        const ans = (await rl.question(`Lock ${stageLabel} for ${opts.change}? [y/N]: `))
           .trim()
           .toLowerCase();
         if (ans !== 'y' && ans !== 'yes') {
@@ -225,6 +227,13 @@ program
     }
     const projectDir = opts.cwd as string;
     const approver = await resolveApprover(projectDir, opts.by as string | undefined);
+    if (stage === 'light') {
+      const res = approveLight(projectDir, opts.change as string, approver);
+      generateWikiIndexes(projectDir);
+      console.log(`APPROVED Light Gate for ${res.changeId} by ${approver}`);
+      console.log(`  Light baseline: ${res.baselinePath} (${res.contentHash})`);
+      return;
+    }
     const res = approveStage(projectDir, opts.change as string, stage, approver);
     generateWikiIndexes(projectDir);
     console.log(
@@ -267,6 +276,7 @@ changeCmd
   .description('Create a new Change Record and initialize its state machine')
   .option('--supersedes <list>', 'Comma-separated artifact keys to supersede (e.g., REQ-001@v1)')
   .option('--type <type>', 'Change type (feature|bugfix|behavior|refactor|migration|debt)', 'feature')
+  .option('--fast', 'Use fast-track flow (Light Gate) for small bugfix or refactor without supersedes', false)
   .option('--skip-wiki-check', 'Allow creating a change before wiki/current/overview.md exists', false)
   .option('--cwd <dir>', 'Target project directory', process.cwd())
   .action((title, opts) => {
@@ -275,10 +285,24 @@ changeCmd
       title: title as string,
       supersedes: parseCsv<string>(opts.supersedes),
       changeType: opts.type as string,
+      fast: Boolean(opts.fast),
       skipWikiCheck: Boolean(opts.skipWikiCheck),
     });
     generateWikiIndexes(projectDir);
-    console.log(`Created ${state.change_id} (${state.slug}) — status: ${state.status}`);
+    console.log(
+      `Created ${state.change_id} (${state.slug}) — flow: ${state.flow ?? 'full'}, status: ${state.status}`,
+    );
+  });
+
+changeCmd
+  .command('upgrade <changeId>')
+  .description('Upgrade a fast-track Change Record to full flow (moves to RA_DRAFT)')
+  .option('--cwd <dir>', 'Target project directory', process.cwd())
+  .action((changeId, opts) => {
+    const projectDir = opts.cwd as string;
+    const state = upgradeToFull(projectDir, changeId as string);
+    generateWikiIndexes(projectDir);
+    console.log(`${state.change_id} upgraded to full flow -> ${state.status}`);
   });
 
 changeCmd
@@ -292,7 +316,7 @@ changeCmd
       return;
     }
     for (const c of changes) {
-      console.log(`${c.change_id}\t${c.status}\t${c.title}`);
+      console.log(`${c.change_id}\t${c.flow ?? 'full'}\t${c.status}\t${c.title}`);
     }
   });
 

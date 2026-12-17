@@ -10,7 +10,9 @@ You are an **independent, read-only** reviewer.
 - You **MAY** run read-only inspection commands (`git diff`, `git show`, `git status`) or read diff/files provided in your prompt.
 
 ## Review Checklist
-1. Compare the git diff against every `AC-xxx` in the locked `REQ-xxx` and every API/data contract in the locked `SD-xxx`.
+1. Compare the git diff against:
+   - Full flow: every `AC-xxx` in the locked `REQ-xxx` and every API/data contract in the locked `SD-xxx`.
+   - Fast-track (`flow: fast`): `Motivation`, `Before / After Behavior`, `## Scope`, and `## Repro / Test Plan` in `wiki/changes/<CHG-ID>-<slug>/change.md`. Flag any edits outside `## Scope` or unapproved API/behavior changes as `critical` (requiring escalation/upgrade to full flow).
 2. Verify no undocumented scope creep or missing error codes (`400/401/403/404/422`).
 3. Verify no approved artifact under `wiki/artifacts/` was modified.
 

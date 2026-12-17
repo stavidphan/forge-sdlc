@@ -8,10 +8,14 @@
     "change_id": { "type": "string", "pattern": "^CHG-[0-9]{4,}$" },
     "slug": { "type": "string", "minLength": 1 },
     "title": { "type": "string", "minLength": 1 },
+    "flow": { "type": "string", "enum": ["full", "fast"] },
+    "change_type": { "type": "string" },
     "status": {
       "type": "string",
       "enum": [
         "CREATED",
+        "LIGHT_DRAFT",
+        "LIGHT_APPROVED",
         "RA_DRAFT",
         "RA_APPROVED",
         "SD_DRAFT",

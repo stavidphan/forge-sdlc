@@ -8,6 +8,8 @@ import {
   syncProject,
   createChange,
   approveStage,
+  approveLight,
+  upgradeToFull,
   checkGate,
   transitionChangeState,
   readRegistry,
@@ -247,5 +249,140 @@ describe('Workflow: Installer, Adapters, Gates, State Machine & Claude Hook', ()
     expect(reg.artifacts['REQ-001@v2'].status).toBe('approved');
     // Original v1 file remains untouched on disk
     expect(fs.existsSync(path.join(tmpDir, 'wiki/artifacts/requirements/REQ-001.md'))).toBe(true);
+  });
+
+  it('fast-track flow: Light Gate, hash tampering check, regression-proof, and upgrade to full', () => {
+    initProject(tmpDir, {
+      tools: ['antigravity'],
+      profiles: ['python'],
+      packs: ['core', 'change', 'sdlc-exec'],
+    });
+
+    // Rejects --fast for feature
+    expect(() =>
+      createChange(tmpDir, {
+        title: 'New feature fast',
+        changeType: 'feature',
+        fast: true,
+        skipWikiCheck: true,
+      }),
+    ).toThrow(/only allowed for 'bugfix' or 'refactor'/);
+
+    // Create bugfix --fast
+    const chg = createChange(tmpDir, {
+      title: 'Fix null pointer in parser',
+      changeType: 'bugfix',
+      fast: true,
+      actor: 'Duy Pham',
+      skipWikiCheck: true,
+    });
+    expect(chg.flow).toBe('fast');
+    expect(chg.change_type).toBe('bugfix');
+
+    // checkGate exec fails before Light Gate
+    expect(checkGate(tmpDir, 'exec', chg.change_id).ok).toBe(false);
+    // checkGate sd is not applicable for fast-track
+    expect(checkGate(tmpDir, 'sd', chg.change_id).ok).toBe(false);
+
+    // approveLight fails while placeholders remain
+    expect(() => approveLight(tmpDir, chg.change_id, 'Duy Pham')).toThrow(/placeholders/);
+
+    // Fill change.md
+    const changeMdPath = path.join(
+      tmpDir,
+      `wiki/changes/${chg.change_id}-${chg.slug}/change.md`,
+    );
+    const validChangeMd = [
+      '---',
+      `change_id: ${chg.change_id}`,
+      `title: "Fix null pointer in parser"`,
+      `change_type: bugfix`,
+      `flow: fast`,
+      `status: CREATED`,
+      '---',
+      '',
+      `# ${chg.change_id}: Fix null pointer in parser`,
+      '',
+      '## Motivation',
+      'Parser crashes when input line is empty.',
+      '',
+      '## Before / After Behavior',
+      '- **Before:** Throws TypeError on empty line.',
+      '- **After:** Returns empty token list.',
+      '',
+      '## Scope',
+      '- `src/parser.py`',
+      '- `tests/test_parser.py`',
+      '',
+      '## Repro / Test Plan',
+      'Add regression test with empty string input; verify fail before fix and pass after.',
+      '',
+    ].join('\n');
+    fs.writeFileSync(changeMdPath, validChangeMd, 'utf8');
+
+    // Light Gate approval succeeds
+    const lightRes = approveLight(tmpDir, chg.change_id, 'Duy Pham');
+    expect(lightRes.stage).toBe('light');
+    expect(checkGate(tmpDir, 'exec', chg.change_id).ok).toBe(true);
+
+    // Tampering change.md after Light Gate blocks exec gate
+    fs.writeFileSync(changeMdPath, validChangeMd + '\nSneaky edit\n', 'utf8');
+    const tamperedCheck = checkGate(tmpDir, 'exec', chg.change_id);
+    expect(tamperedCheck.ok).toBe(false);
+    expect(tamperedCheck.errors.some((e) => e.includes('hash mismatch'))).toBe(true);
+
+    // Restore change.md -> passes again
+    fs.writeFileSync(changeMdPath, validChangeMd, 'utf8');
+    expect(checkGate(tmpDir, 'exec', chg.change_id).ok).toBe(true);
+
+    // Execute -> Review -> Official UT -> PR_READY (without ut-spec.md, with regression-proof.md)
+    transitionChangeState(tmpDir, chg.change_id, 'EXECUTING', 'Duy Pham');
+    transitionChangeState(tmpDir, chg.change_id, 'REVIEWING', 'Duy Pham');
+    const findingsDir = path.join(tmpDir, `.forge/runs/${chg.change_id}/findings`);
+    fs.mkdirSync(findingsDir, { recursive: true });
+    fs.writeFileSync(path.join(findingsDir, 'review-spec-r1.yaml'), 'verdict: PASS\n', 'utf8');
+    fs.writeFileSync(path.join(findingsDir, 'review-quality-r1.yaml'), 'verdict: PASS\n', 'utf8');
+    transitionChangeState(tmpDir, chg.change_id, 'OFFICIAL_UT', 'Duy Pham');
+
+    const evidenceDir = path.join(tmpDir, `.forge/runs/${chg.change_id}/evidence`);
+    fs.mkdirSync(evidenceDir, { recursive: true });
+    fs.writeFileSync(path.join(evidenceDir, 'official-ut.log'), '1 passed\n', 'utf8');
+    fs.writeFileSync(path.join(evidenceDir, 'summary.md'), '# Summary\n', 'utf8');
+
+    // Missing regression-proof.md blocks PR_READY for bugfix
+    expect(() => transitionChangeState(tmpDir, chg.change_id, 'PR_READY', 'Duy Pham')).toThrow(
+      /regression-proof\.md/,
+    );
+
+    fs.writeFileSync(
+      path.join(evidenceDir, 'regression-proof.md'),
+      'Fail before fix -> Pass after fix\n',
+      'utf8',
+    );
+    const prReady = transitionChangeState(tmpDir, chg.change_id, 'PR_READY', 'Duy Pham');
+    expect(prReady.status).toBe('PR_READY');
+
+    // Upgrade flow test: refactor --fast -> LIGHT_APPROVED -> EXECUTING -> ESCALATED -> upgradeToFull
+    const chg2 = createChange(tmpDir, {
+      title: 'Refactor auth helper',
+      changeType: 'refactor',
+      fast: true,
+      actor: 'Duy Pham',
+      skipWikiCheck: true,
+    });
+    const chg2Md = path.join(tmpDir, `wiki/changes/${chg2.change_id}-${chg2.slug}/change.md`);
+    fs.writeFileSync(
+      chg2Md,
+      validChangeMd.replace(chg.change_id, chg2.change_id),
+      'utf8',
+    );
+    approveLight(tmpDir, chg2.change_id, 'Duy Pham');
+    transitionChangeState(tmpDir, chg2.change_id, 'EXECUTING', 'Duy Pham');
+    transitionChangeState(tmpDir, chg2.change_id, 'ESCALATED', 'Duy Pham', 'Touches public API');
+
+    const upgraded = upgradeToFull(tmpDir, chg2.change_id, 'Duy Pham');
+    expect(upgraded.flow).toBe('full');
+    expect(upgraded.status).toBe('RA_DRAFT');
+    expect(upgraded.baseline_path).toBeNull();
   });
 });

@@ -77,7 +77,7 @@ export function buildAgentsMdBlock(config: ForgeConfig): string {
     '',
     '1. **Project Knowledge:** Check `wiki/current/index.md` before scanning the codebase.',
     '2. **Controlled Artifacts (`wiki/artifacts/`):** NEVER edit an artifact whose status is `approved`. Changes require a new Change Record (`/forge-change --supersedes <ID@vN>`).',
-    '3. **Hard Gates:** Never skip RA (Gate 1) or SD (Gate 2). Always run `.forge/bin/forge check gate <stage> --change <CHG-ID>` before advancing.',
+    '3. **Hard Gates:** Never skip the required gates for your flow (full: Gate 1 RA & Gate 2 SD; fast-track: Light Gate). Always run `.forge/bin/forge check gate <stage> --change <CHG-ID>` before advancing.',
     '4. **Wiki Maintenance:** `/forge-wiki-update` may only write inside `wiki/current/`.',
     `5. **Active Profiles:** ${config.profiles.join(', ')} | Artifact language: ${config.artifact_language} | Max rework: ${config.policy.max_rework}.`,
   ].join('\n');

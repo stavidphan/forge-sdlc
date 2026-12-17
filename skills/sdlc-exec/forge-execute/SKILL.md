@@ -25,7 +25,9 @@ NEVER auto-merge the branch; stop at `PR_READY`.
    .forge/bin/forge change transition <CHG-ID> EXECUTING --note "Autonomous execution started"
    ```
 3. Create an isolated git branch (or git worktree) named `feat/<CHG-ID>-<slug>`.
-4. Read `wiki/changes/<CHG-ID>-<slug>/baseline.yaml` and load all locked baseline artifacts (`PRD`, `REQ`, `SD`, `ADR`, `TD`) plus active stack profiles from `.forge/profiles/*/profile.yaml` (using each profile's `root` directory as `cwd` for `lint`, `typecheck`, `build`, `test_unit`, and `test_api`).
+4. Read `wiki/changes/<CHG-ID>-<slug>/baseline.yaml` and active stack profiles from `.forge/profiles/*/profile.yaml` (using each profile's `root` directory as `cwd` for `lint`, `typecheck`, `build`, `test_unit`, and `test_api`):
+   - **Full flow (`flow: full`):** load all locked baseline artifacts (`PRD`, `REQ`, `SD`, `ADR`, `TD`).
+   - **Fast-track (`flow: fast`):** load `wiki/changes/<CHG-ID>-<slug>/change.md` (`Motivation`, `Scope`, `Repro / Test Plan`). If at any point the change requires altering approved behavior/API or touching files outside `## Scope`, transition to `ESCALATED` and instruct the human to run `.forge/bin/forge change upgrade <CHG-ID>`.
 
 ### Stage 2: Task DAG Planning
 1. Dispatch `forge-planner` (or execute inline if the current tool has no subagent files, e.g., Antigravity) to decompose `SD-xxx` into atomic, dependency-ordered tasks and write `.forge/runs/<CHG-ID>/tasks.yaml`:
@@ -63,16 +65,19 @@ Run TWO independent, read-only reviewers in order (never let the implementer sel
   - Dispatch a fresh rework developer with the findings YAML, fix issues, re-run tests, transition back to `REVIEWING`, and repeat both reviews.
 - **If BOTH reviews return `PASS` (0 critical/major):** proceed to Stage 5.
 
-### Stage 5: Official API-Level UT Spec & UT Code
+### Stage 5: Official API-Level UT (or Fast-Track Verification)
 Transition state:
 ```bash
 .forge/bin/forge change transition <CHG-ID> OFFICIAL_UT --note "2-stage review passed"
 ```
-Dispatch `forge-ut-engineer` with locked `SD-xxx`, `TD-xxx`, active profiles (`.forge/profiles/*/profile.yaml`), and implemented code:
-1. Generate Official UT Specification at `.forge/runs/<CHG-ID>/evidence/ut-spec.md` (using `.forge/custom/templates/ut-spec.md`, `.forge/profiles/<profile>/ut-spec-template.md`, or `.forge/templates/ut-spec.md`).
-2. Implement Official API-Level UT Code per active profile (`pytest TestClient/httpx` for Python, Vitest/Playwright for Vite, `MockMvc` for Java) covering happy paths, 400/422 validation, 401/403 auth, and state assertions.
-3. Run the full API-level test suite + profile lint/typecheck/build commands (in each profile's `root`). Save raw logs to `.forge/runs/<CHG-ID>/evidence/official-ut.log`.
-4. Confirm 100% PASS (if failures occur, transition to `REWORK` and fix).
+- **Full flow (`flow: full`):** Dispatch `forge-ut-engineer` with locked `SD-xxx`, `TD-xxx`, active profiles (`.forge/profiles/*/profile.yaml`), and implemented code:
+  1. Generate Official UT Specification at `.forge/runs/<CHG-ID>/evidence/ut-spec.md` (using `.forge/custom/templates/ut-spec.md`, `.forge/profiles/<profile>/ut-spec-template.md`, or `.forge/templates/ut-spec.md`).
+  2. Implement Official API-Level UT Code per active profile (`pytest TestClient/httpx` for Python, Vitest/Playwright for Vite, `MockMvc` for Java) covering happy paths, 400/422 validation, 401/403 auth, and state assertions.
+  3. Run the full API-level test suite + profile lint/typecheck/build commands (in each profile's `root`). Save raw logs to `.forge/runs/<CHG-ID>/evidence/official-ut.log`.
+  4. Confirm 100% PASS (if failures occur, transition to `REWORK` and fix).
+- **Fast-track (`flow: fast`):**
+  - **`bugfix`:** Write/run a regression test reproducing the bug (confirm fail before fix, pass after fix), run profile lint/typecheck/tests, save raw logs to `.forge/runs/<CHG-ID>/evidence/official-ut.log`, and document fail-before/pass-after proof in `.forge/runs/<CHG-ID>/evidence/regression-proof.md`.
+  - **`refactor`:** Run existing test suite + profile lint/typecheck/build commands, and save raw logs to `.forge/runs/<CHG-ID>/evidence/official-ut.log` (no new `ut-spec.md` required).
 
 ### Stage 6: Verification, Evidence & PR Ready
 1. Run `.forge/bin/forge verify` to prove no approved artifact was touched.
