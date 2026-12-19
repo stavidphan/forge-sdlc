@@ -2,11 +2,15 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import type {
+  ClaimDriftEntry,
   ClaimsSidecar,
+  CodeFileNode,
   ModuleNode,
   ModuleTree,
   ProfileName,
   WikiPageFrontmatter,
+  WikiPageJob,
+  WikiRunState,
 } from './types.js';
 import {
   getWikiArtifactsDir,
@@ -18,9 +22,17 @@ import {
 } from './paths.js';
 import { getGitHeadShort, readConfig } from './config.js';
 import { parseFrontmatter } from './frontmatter.js';
-import { validateWikiPageFrontmatter } from './schema.js';
+import { validateClaimsSidecar, validateWikiPageFrontmatter } from './schema.js';
 import { readRegistry } from './registry.js';
 import { listChangeStates } from './state.js';
+import {
+  analyzeCodeFiles,
+  buildCodeGraph,
+  clusterFilesByAffinity,
+  computeModuleDependenciesAndWaves,
+} from './analyzer.js';
+import { evaluateAllClaims, evaluateClaimEntry, relocateClaims, stampAllClaims } from './claims.js';
+import { buildWikiGraph } from './graph.js';
 
 const ALWAYS_IGNORED_DIRS = new Set([
   '.git',
@@ -197,12 +209,20 @@ function chunkFilesToNodes(
   wikiPrefix: string,
   files: string[],
   threshold: number,
+  fileGraph?: Map<string, CodeFileNode>,
 ): ModuleNode[] {
-  const chunks: ModuleNode[] = [];
-  for (let i = 0; i < files.length; i += threshold) {
-    const partIndex = Math.floor(i / threshold) + 1;
-    const partFiles = files.slice(i, i + threshold);
-    chunks.push({
+  const groups = fileGraph
+    ? clusterFilesByAffinity(files, fileGraph, threshold)
+    : (() => {
+        const out: string[][] = [];
+        for (let i = 0; i < files.length; i += threshold) {
+          out.push(files.slice(i, i + threshold));
+        }
+        return out;
+      })();
+  return groups.map((partFiles, idx) => {
+    const partIndex = idx + 1;
+    return {
       id: `${baseId}-part-${partIndex}`,
       name: `${baseName}-part-${partIndex}`,
       scope,
@@ -210,9 +230,8 @@ function chunkFilesToNodes(
       wiki_page: `${wikiPrefix}/${baseName}/part-${partIndex}.md`,
       files: partFiles,
       children: [],
-    });
-  }
-  return chunks;
+    };
+  });
 }
 
 function buildModuleNode(
@@ -221,6 +240,7 @@ function buildModuleNode(
   threshold: number,
   wikiPrefix: string,
   depth: number,
+  fileGraph?: Map<string, CodeFileNode>,
 ): ModuleNode | null {
   const allFiles = collectCodeFiles(absDir, projectDir);
   if (allFiles.length === 0) return null;
@@ -242,7 +262,7 @@ function buildModuleNode(
     };
   }
 
-  // If max depth reached or no subdirectories, split deterministically into bounded chunks
+  // If max depth reached or no subdirectories, split by dependency cohesion into bounded chunks
   const subdirs = fs
     .readdirSync(absDir, { withFileTypes: true })
     .filter((e) => e.isDirectory() && !shouldIgnoreDir(e.name, absDir, projectDir))
@@ -256,7 +276,7 @@ function buildModuleNode(
       path: relDir,
       wiki_page: `${wikiPrefix}/${name}/overview.md`,
       files: [],
-      children: chunkFilesToNodes(id, name, scope, relDir, wikiPrefix, allFiles, threshold),
+      children: chunkFilesToNodes(id, name, scope, relDir, wikiPrefix, allFiles, threshold, fileGraph),
     };
   }
 
@@ -269,7 +289,7 @@ function buildModuleNode(
     const full = path.join(absDir, entry.name);
     if (entry.isDirectory()) {
       if (shouldIgnoreDir(entry.name, absDir, projectDir)) continue;
-      const child = buildModuleNode(full, projectDir, threshold, `${wikiPrefix}/${name}`, depth + 1);
+      const child = buildModuleNode(full, projectDir, threshold, `${wikiPrefix}/${name}`, depth + 1, fileGraph);
       if (child) children.push(child);
     } else if (entry.isFile() && CODE_EXTENSIONS.has(path.extname(entry.name).toLowerCase())) {
       directFiles.push(toPosixPath(path.relative(projectDir, full)));
@@ -286,6 +306,7 @@ function buildModuleNode(
         `${wikiPrefix}/${name}`,
         directFiles,
         threshold,
+        fileGraph,
       ),
     );
     return {
@@ -315,6 +336,12 @@ export function scanProjectForWiki(projectDir: string): ModuleTree {
   const threshold = config?.policy.wiki_split_threshold_files ?? 12;
   const detected = detectProfiles(projectDir);
   const profiles = config?.profiles?.length ? config.profiles : detected;
+  const commit = getGitHeadShort(projectDir);
+
+  // Collect all code files first to run static import/symbol analysis for cohesion clustering
+  const allRepoCodeFiles = collectCodeFiles(projectDir, projectDir);
+  const analyzed = analyzeCodeFiles(projectDir, allRepoCodeFiles);
+  const fileGraph = new Map<string, CodeFileNode>(analyzed.files.map((f) => [f.path, f]));
 
   const modules: ModuleNode[] = [];
   const rootDirectFiles: string[] = [];
@@ -325,7 +352,7 @@ export function scanProjectForWiki(projectDir: string): ModuleTree {
     const full = path.join(projectDir, entry.name);
     if (entry.isDirectory()) {
       if (shouldIgnoreDir(entry.name, projectDir, projectDir)) continue;
-      const node = buildModuleNode(full, projectDir, threshold, 'wiki/current/modules', 0);
+      const node = buildModuleNode(full, projectDir, threshold, 'wiki/current/modules', 0, fileGraph);
       if (node) modules.push(node);
     } else if (entry.isFile() && CODE_EXTENSIONS.has(path.extname(entry.name).toLowerCase())) {
       rootDirectFiles.push(entry.name);
@@ -344,11 +371,17 @@ export function scanProjectForWiki(projectDir: string): ModuleTree {
     });
   }
 
+  const codeGraph = buildCodeGraph(projectDir, commit, modules, analyzed.files, analyzed.artifacts);
+  const { cycles, waves } = computeModuleDependenciesAndWaves(modules, analyzed.files);
+
   const tree: ModuleTree = {
     generated_at: new Date().toISOString(),
-    commit: getGitHeadShort(projectDir),
+    commit,
     profiles,
     modules,
+    cycles,
+    generation_waves: waves,
+    artifacts: analyzed.artifacts,
   };
 
   const currentDir = getWikiCurrentDir(projectDir);
@@ -356,6 +389,10 @@ export function scanProjectForWiki(projectDir: string): ModuleTree {
   writeFileAtomic(
     path.join(currentDir, 'module_tree.json'),
     JSON.stringify(tree, null, 2) + '\n',
+  );
+  writeFileAtomic(
+    path.join(currentDir, 'code_graph.json'),
+    JSON.stringify(codeGraph, null, 2) + '\n',
   );
 
   return tree;
@@ -432,6 +469,7 @@ export function generateWikiIndexes(projectDir: string): string[] {
   const currentDir = getWikiCurrentDir(projectDir);
   if (fs.existsSync(currentDir)) {
     buildDirIndex(currentDir, 'Living Project Wiki');
+    buildWikiGraph(projectDir);
   }
 
   // Artifacts index grouped by status
@@ -555,7 +593,11 @@ function slugifyHeading(text: string): string {
     .replace(/\s+/g, '-');
 }
 
-export function lintWiki(projectDir: string): WikiLintResult {
+export interface WikiLintOptions {
+  strict?: boolean;
+}
+
+export function lintWiki(projectDir: string, options: WikiLintOptions = {}): WikiLintResult {
   const currentDir = getWikiCurrentDir(projectDir);
   const issues: WikiLintIssue[] = [];
   let checked = 0;
@@ -570,7 +612,12 @@ export function lintWiki(projectDir: string): WikiLintResult {
 
   const seenIds = new Map<string, string>();
   const allPages = new Set<string>();
+  const pageTypes = new Map<string, string>();
+  const pageIds = new Map<string, string>();
+  const pageMermaidHeaders = new Map<string, string[]>();
   const linkedPages = new Set<string>();
+  const proseLinkedPages = new Set<string>();
+  const outgoingProseLinks = new Map<string, number>();
 
   function collectLinkedFromIndex(dir: string): void {
     const idx = path.join(dir, 'index.md');
@@ -600,6 +647,10 @@ export function lintWiki(projectDir: string): WikiLintResult {
         allPages.add(rel);
         const raw = fs.readFileSync(full, 'utf8');
         const parsed = parseFrontmatter<WikiPageFrontmatter>(raw);
+        if (parsed.frontmatter.type) pageTypes.set(rel, parsed.frontmatter.type);
+        if (parsed.frontmatter.id) pageIds.set(rel, parsed.frontmatter.id);
+        outgoingProseLinks.set(rel, 0);
+        const mermaidHeaders: string[] = [];
 
         if (!parsed.hasFrontmatter) {
           issues.push({ file: rel, message: 'Missing YAML frontmatter.' });
@@ -642,7 +693,12 @@ export function lintWiki(projectDir: string): WikiLintResult {
           if (!fs.existsSync(targetAbs)) {
             issues.push({ file: rel, message: `Broken relative link: ${href}` });
           } else {
-            linkedPages.add(toPosixPath(path.relative(projectDir, targetAbs)));
+            const targetNorm = toPosixPath(path.relative(projectDir, targetAbs));
+            linkedPages.add(targetNorm);
+            if (targetNorm !== rel) {
+              proseLinkedPages.add(targetNorm);
+              outgoingProseLinks.set(rel, (outgoingProseLinks.get(rel) ?? 0) + 1);
+            }
             if (anchor && targetAbs.endsWith('.md')) {
               const targetMd = fs.readFileSync(targetAbs, 'utf8');
               const headings = Array.from(targetMd.matchAll(/^#{1,6}\s+(.+)$/gm)).map((h) =>
@@ -669,8 +725,11 @@ export function lintWiki(projectDir: string): WikiLintResult {
               file: rel,
               message: `Invalid or unrecognized Mermaid diagram header: "${firstLine ?? ''}"`,
             });
+          } else {
+            mermaidHeaders.push(firstLine);
           }
         }
+        pageMermaidHeaders.set(rel, mermaidHeaders);
       }
     }
   }
@@ -708,8 +767,9 @@ export function lintWiki(projectDir: string): WikiLintResult {
     }
   }
 
-  // Validate .claims/*.claims.json sidecars
+  // Validate .claims/*.claims.json sidecars (schema + line bounds + snippet hash drift)
   const claimsDir = path.join(currentDir, '.claims');
+  const pagesWithClaims = new Set<string>();
   if (fs.existsSync(claimsDir)) {
     for (const file of fs.readdirSync(claimsDir)) {
       if (!file.endsWith('.json')) continue;
@@ -718,18 +778,34 @@ export function lintWiki(projectDir: string): WikiLintResult {
         const sidecar = JSON.parse(
           fs.readFileSync(path.join(claimsDir, file), 'utf8'),
         ) as ClaimsSidecar;
+        const schemaCheck = validateClaimsSidecar(sidecar);
+        if (!schemaCheck.valid) {
+          for (const err of schemaCheck.errors) {
+            issues.push({
+              file: relSidecar,
+              message: `Claims sidecar schema error: ${err}`,
+            });
+          }
+        }
         if (!sidecar.page || !fs.existsSync(path.join(projectDir, sidecar.page))) {
           issues.push({
             file: relSidecar,
             message: `Claims sidecar references missing wiki page '${sidecar.page ?? ''}'.`,
           });
+        } else if ((sidecar.claims ?? []).length > 0) {
+          pagesWithClaims.add(toPosixPath(sidecar.page));
         }
         for (const claim of sidecar.claims ?? []) {
-          const srcFile = claim.source.split('#')[0];
-          if (!fs.existsSync(path.resolve(projectDir, srcFile))) {
+          const ev = evaluateClaimEntry(projectDir, relSidecar, sidecar.page ?? '', claim);
+          if (ev.status === 'stale') {
             issues.push({
               file: relSidecar,
-              message: `Claim source file not found: '${srcFile}'.`,
+              message: `Stale claim (${ev.source}): ${ev.reason ?? 'source drifted.'}`,
+            });
+          } else if (options.strict && ev.status === 'relocated') {
+            issues.push({
+              file: relSidecar,
+              message: `Relocated claim (${ev.source} -> ${ev.new_source}): run 'forge wiki claims relocate'.`,
             });
           }
         }
@@ -739,6 +815,47 @@ export function lintWiki(projectDir: string): WikiLintResult {
           message: `Invalid JSON: ${err instanceof Error ? err.message : String(err)}`,
         });
       }
+    }
+  }
+
+  // Strict checks: claims coverage, prose cross-linking, and diagram coverage
+  if (options.strict) {
+    for (const page of allPages) {
+      const pType = pageTypes.get(page);
+      if ((pType === 'module' || pType === 'architecture') && !pagesWithClaims.has(page)) {
+        issues.push({
+          file: page,
+          message: `Strict lint: missing grounded claims sidecar (.claims/${pageIds.get(page) ?? 'id'}.claims.json) with at least 1 claim.`,
+        });
+      }
+      if (allPages.size > 1 && page !== 'wiki/current/overview.md') {
+        const hasProseEdge = proseLinkedPages.has(page) || (outgoingProseLinks.get(page) ?? 0) > 0;
+        if (!hasProseEdge) {
+          issues.push({
+            file: page,
+            message: `Strict lint: island page has no prose Markdown cross-links (only listed in index.md).`,
+          });
+        }
+      }
+    }
+
+    const depHeaders = pageMermaidHeaders.get('wiki/current/dependencies.md');
+    if (depHeaders && !depHeaders.some((h) => h.startsWith('flowchart') || h.startsWith('graph'))) {
+      issues.push({
+        file: 'wiki/current/dependencies.md',
+        message: 'Strict lint: dependencies.md must include a Mermaid flowchart or graph diagram.',
+      });
+    }
+    const flowHeaders = pageMermaidHeaders.get('wiki/current/architecture/data-flow.md');
+    if (
+      flowHeaders &&
+      !flowHeaders.some((h) => h.startsWith('sequenceDiagram') || h.startsWith('stateDiagram'))
+    ) {
+      issues.push({
+        file: 'wiki/current/architecture/data-flow.md',
+        message:
+          'Strict lint: architecture/data-flow.md must include a Mermaid sequenceDiagram or stateDiagram.',
+      });
     }
   }
 
@@ -752,6 +869,8 @@ export interface AffectedWikiResult {
   deletedFiles: string[];
   affectedPages: string[];
   unmappedChangedFiles: string[];
+  staleClaims: ClaimDriftEntry[];
+  relocatedClaims: ClaimDriftEntry[];
   warnings: string[];
 }
 
@@ -831,6 +950,8 @@ export function findAffectedWikiPages(
       deletedFiles: [],
       affectedPages: [],
       unmappedChangedFiles: [],
+      staleClaims: [],
+      relocatedClaims: [],
       warnings: ['wiki/current/ does not exist.'],
     };
   }
@@ -979,7 +1100,13 @@ export function findAffectedWikiPages(
     for (const mod of tree.modules) visit(mod, []);
   }
 
-  // Map via .claims/*.claims.json
+  // Map via .claims/*.claims.json + evaluate live 3-state claim drift
+  const claimEval = evaluateAllClaims(projectDir);
+  for (const stale of claimEval.stale) {
+    affected.add(toPosixPath(stale.page));
+    const srcFile = toPosixPath(stale.source.split('#')[0]);
+    if (allTouched.has(srcFile)) mappedFiles.add(srcFile);
+  }
   const claimsDir = path.join(currentDir, '.claims');
   if (fs.existsSync(claimsDir)) {
     for (const file of fs.readdirSync(claimsDir)) {
@@ -997,7 +1124,10 @@ export function findAffectedWikiPages(
         const srcFile = toPosixPath(claim.source.split('#')[0]);
         if (allTouched.has(srcFile)) {
           mappedFiles.add(srcFile);
-          affected.add(toPosixPath(sidecar.page));
+          // Only mark page affected when claim is unstamped or stale (not merely relocated/verified)
+          if (!claim.snippet_hash) {
+            affected.add(toPosixPath(sidecar.page));
+          }
         }
       }
     }
@@ -1022,6 +1152,8 @@ export function findAffectedWikiPages(
     deletedFiles: Array.from(deletedSet).sort(),
     affectedPages: Array.from(affected).sort(),
     unmappedChangedFiles,
+    staleClaims: claimEval.stale,
+    relocatedClaims: claimEval.relocated,
     warnings,
   };
 }
@@ -1061,4 +1193,248 @@ export function checkWikiBoundary(projectDir: string): WikiBoundaryResult {
   }
 
   return { ok: violations.length === 0, violations };
+}
+
+function getWikiRunPath(projectDir: string): string {
+  return path.join(getWikiCurrentDir(projectDir), '.run.json');
+}
+
+export function getWikiRunStatus(projectDir: string): WikiRunState | null {
+  const runPath = getWikiRunPath(projectDir);
+  if (!fs.existsSync(runPath)) return null;
+  try {
+    return JSON.parse(fs.readFileSync(runPath, 'utf8')) as WikiRunState;
+  } catch {
+    return null;
+  }
+}
+
+export interface PlanWikiRunOptions {
+  mode: 'init' | 'update';
+  sinceRef?: string;
+  reset?: boolean;
+}
+
+/**
+ * Builds or resumes a durable wave-ordered page job queue at wiki/current/.run.json.
+ * In update mode, auto-relocates shifted claims first and surfaces only truly stale claims.
+ */
+export function planWikiRun(projectDir: string, options: PlanWikiRunOptions): WikiRunState {
+  const currentDir = getWikiCurrentDir(projectDir);
+  const runPath = getWikiRunPath(projectDir);
+
+  if (!options.reset && fs.existsSync(runPath)) {
+    const existing = getWikiRunStatus(projectDir);
+    if (existing && existing.status === 'in_progress' && existing.mode === options.mode) {
+      return existing;
+    }
+  }
+
+  let tree: ModuleTree;
+  const treePath = path.join(currentDir, 'module_tree.json');
+  if (fs.existsSync(treePath)) {
+    tree = JSON.parse(fs.readFileSync(treePath, 'utf8')) as ModuleTree;
+  } else {
+    tree = scanProjectForWiki(projectDir);
+  }
+
+  // Flatten module tree
+  const nodeById = new Map<string, ModuleNode>();
+  const parentNodes: ModuleNode[] = [];
+  const walk = (n: ModuleNode): void => {
+    nodeById.set(n.id, n);
+    if (n.children.length > 0) parentNodes.push(n);
+    for (const c of n.children) walk(c);
+  };
+  for (const m of tree.modules) walk(m);
+
+  const jobs: WikiPageJob[] = [];
+  const waves: string[][] = [];
+
+  if (options.mode === 'init') {
+    const leafWaves = tree.generation_waves ?? [
+      Array.from(nodeById.values())
+        .filter((n) => n.children.length === 0)
+        .map((n) => n.id)
+        .sort(),
+    ];
+
+    leafWaves.forEach((waveIds, wIdx) => {
+      const jobIds: string[] = [];
+      for (const modId of waveIds) {
+        const mod = nodeById.get(modId);
+        if (!mod) continue;
+        jobs.push({
+          id: mod.id,
+          page: toPosixPath(mod.wiki_page),
+          kind: 'leaf',
+          wave: wIdx,
+          depends_on: (mod.depends_on ?? []).filter((d) => nodeById.has(d)),
+          files: mod.files,
+          stale_claims: [],
+          status: fs.existsSync(path.join(projectDir, mod.wiki_page)) ? 'done' : 'pending',
+        });
+        jobIds.push(mod.id);
+      }
+      if (jobIds.length > 0) waves.push(jobIds);
+    });
+
+    // Parent overview wave
+    const parentWaveIdx = waves.length;
+    const parentJobIds: string[] = [];
+    for (const p of parentNodes.sort((a, b) => a.id.localeCompare(b.id))) {
+      jobs.push({
+        id: p.id,
+        page: toPosixPath(p.wiki_page),
+        kind: 'parent_overview',
+        wave: parentWaveIdx,
+        depends_on: p.children.map((c) => c.id),
+        files: p.files,
+        stale_claims: [],
+        status: fs.existsSync(path.join(projectDir, p.wiki_page)) ? 'done' : 'pending',
+      });
+      parentJobIds.push(p.id);
+    }
+    if (parentJobIds.length > 0) waves.push(parentJobIds);
+
+    // Architecture & synthesis wave
+    const archWaveIdx = waves.length;
+    const archSpecs: Array<{ id: string; page: string; kind: WikiPageJob['kind'] }> = [
+      { id: 'arch-system-context', page: 'wiki/current/architecture/system-context.md', kind: 'architecture' },
+      { id: 'arch-data-flow', page: 'wiki/current/architecture/data-flow.md', kind: 'architecture' },
+      { id: 'arch-tech-stack', page: 'wiki/current/architecture/tech-stack.md', kind: 'architecture' },
+      { id: 'dependencies', page: 'wiki/current/dependencies.md', kind: 'architecture' },
+      { id: 'workflow-local-dev', page: 'wiki/current/workflows/local-dev.md', kind: 'synthesis' },
+      { id: 'workflow-build-and-test', page: 'wiki/current/workflows/build-and-test.md', kind: 'synthesis' },
+      { id: 'overview', page: 'wiki/current/overview.md', kind: 'synthesis' },
+      { id: 'glossary', page: 'wiki/current/glossary.md', kind: 'synthesis' },
+    ];
+    for (const s of archSpecs) {
+      jobs.push({
+        id: s.id,
+        page: s.page,
+        kind: s.kind,
+        wave: archWaveIdx,
+        depends_on: parentJobIds.length > 0 ? parentJobIds : (leafWaves[leafWaves.length - 1] ?? []),
+        files: [],
+        stale_claims: [],
+        status: fs.existsSync(path.join(projectDir, s.page)) ? 'done' : 'pending',
+      });
+    }
+    waves.push(archSpecs.map((s) => s.id));
+  } else {
+    // Update mode: relocate shifted claims first so only truly stale claims enter jobs
+    relocateClaims(projectDir);
+    const diff = findAffectedWikiPages(projectDir, options.sinceRef);
+    const staleByPage = new Map<string, ClaimDriftEntry[]>();
+    for (const sc of diff.staleClaims) {
+      const p = toPosixPath(sc.page);
+      if (!staleByPage.has(p)) staleByPage.set(p, []);
+      staleByPage.get(p)!.push(sc);
+    }
+
+    const waveIds: string[] = [];
+    for (const page of diff.affectedPages) {
+      const id = page.replace(/[^a-zA-Z0-9]+/g, '-').toLowerCase();
+      const kind: WikiPageJob['kind'] = page.includes('/architecture/') || page.endsWith('/dependencies.md')
+        ? 'architecture'
+        : page.endsWith('/overview.md')
+          ? 'synthesis'
+          : 'leaf';
+      jobs.push({
+        id,
+        page,
+        kind,
+        wave: 0,
+        depends_on: [],
+        files: diff.changedFiles,
+        stale_claims: staleByPage.get(page) ?? [],
+        status: 'pending',
+      });
+      waveIds.push(id);
+    }
+    if (waveIds.length > 0) waves.push(waveIds);
+  }
+
+  const now = new Date().toISOString();
+  const state: WikiRunState = {
+    version: 1,
+    mode: options.mode,
+    status: 'in_progress',
+    base_commit: getGitHeadShort(projectDir),
+    since_ref: options.sinceRef ?? null,
+    started_at: now,
+    updated_at: now,
+    completed_at: null,
+    waves,
+    jobs,
+  };
+
+  fs.mkdirSync(currentDir, { recursive: true });
+  writeFileAtomic(runPath, JSON.stringify(state, null, 2) + '\n');
+  return state;
+}
+
+export function markWikiJobDone(projectDir: string, jobIdOrPage: string): WikiRunState {
+  const run = getWikiRunStatus(projectDir);
+  if (!run) {
+    throw new Error(`No active wiki run found at wiki/current/.run.json.`);
+  }
+  const job = run.jobs.find((j) => j.id === jobIdOrPage || j.page === toPosixPath(jobIdOrPage));
+  if (!job) {
+    throw new Error(`Wiki job '${jobIdOrPage}' not found in .run.json.`);
+  }
+  job.status = 'done';
+  run.updated_at = new Date().toISOString();
+  writeFileAtomic(getWikiRunPath(projectDir), JSON.stringify(run, null, 2) + '\n');
+  return run;
+}
+
+export interface FinishWikiRunResult {
+  ok: boolean;
+  relocated: number;
+  stamped: number;
+  checked: number;
+  issues: WikiLintIssue[];
+  boundaryViolations: string[];
+  stampErrors: Array<{ sidecar: string; source: string; reason: string }>;
+}
+
+/**
+ * Fail-closed finalizer: relocates shifted claims, stamps fresh snippet hashes,
+ * rebuilds indexes + graph.json, runs strict lint + boundary checks, and seals .run.json.
+ */
+export function finishWikiRun(projectDir: string): FinishWikiRunResult {
+  const relocRes = relocateClaims(projectDir);
+  const stampRes = stampAllClaims(projectDir);
+  generateWikiIndexes(projectDir);
+  const lintRes = lintWiki(projectDir, { strict: true });
+  const boundaryRes = checkWikiBoundary(projectDir);
+
+  const ok =
+    stampRes.errors.length === 0 && lintRes.ok && boundaryRes.ok;
+
+  if (ok) {
+    const run = getWikiRunStatus(projectDir);
+    if (run) {
+      const now = new Date().toISOString();
+      for (const j of run.jobs) {
+        if (fs.existsSync(path.join(projectDir, j.page))) j.status = 'done';
+      }
+      run.status = 'completed';
+      run.updated_at = now;
+      run.completed_at = now;
+      writeFileAtomic(getWikiRunPath(projectDir), JSON.stringify(run, null, 2) + '\n');
+    }
+  }
+
+  return {
+    ok,
+    relocated: relocRes.claimsRelocated,
+    stamped: stampRes.claimsStamped,
+    checked: lintRes.checked,
+    issues: lintRes.issues,
+    boundaryViolations: boundaryRes.violations,
+    stampErrors: stampRes.errors,
+  };
 }

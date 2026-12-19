@@ -54,6 +54,10 @@ export function validateWikiPageFrontmatter(data: unknown): SchemaValidationResu
   return validateWith('wiki-page.schema.json', data);
 }
 
+export function validateClaimsSidecar(data: unknown): SchemaValidationResult {
+  return validateWith('claims.schema.json', data);
+}
+
 export function validateConfigData(data: unknown): SchemaValidationResult {
   return validateWith('config.schema.json', data);
 }

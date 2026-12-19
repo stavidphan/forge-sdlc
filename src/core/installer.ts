@@ -75,6 +75,10 @@ export function buildAgentsMdBlock(config: ForgeConfig): string {
   return [
     '# Forge SDLC Rules',
     '',
+    'This repository is governed by **Forge SDLC**. When the user runs `/forge-*` or asks for a change in chat, load the matching skill and run `.forge/bin/forge ...` yourself (ask explicit confirmation before `forge approve --yes`).',
+    '- Full flow: `/forge-change` -> `/forge-ra` -> `/forge-approve ra` -> `/forge-sd` -> `/forge-approve sd` -> `/forge-execute` -> `/forge-wiki-update`.',
+    '- Fast-track (`bugfix`/`refactor`, no `--supersedes`): `/forge-change` (`--fast`) -> `/forge-approve light` -> `/forge-execute` -> `/forge-wiki-update`.',
+    '',
     '1. **Project Knowledge:** Check `wiki/current/index.md` before scanning the codebase.',
     '2. **Controlled Artifacts (`wiki/artifacts/`):** NEVER edit an artifact whose status is `approved`. Changes require a new Change Record (`/forge-change --supersedes <ID@vN>`).',
     '3. **Hard Gates:** Never skip the required gates for your flow (full: Gate 1 RA & Gate 2 SD; fast-track: Light Gate). Always run `.forge/bin/forge check gate <stage> --change <CHG-ID>` before advancing.',

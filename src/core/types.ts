@@ -165,6 +165,45 @@ export interface ModuleNode {
   wiki_page: string;
   files: string[];
   children: ModuleNode[];
+  depends_on?: string[];
+  depended_by?: string[];
+  symbols_count?: number;
+}
+
+export interface CodeSymbol {
+  name: string;
+  kind: 'function' | 'class' | 'interface' | 'type' | 'const' | 'enum' | 'record' | 'struct' | 'trait' | 'route';
+  line: number;
+  exported: boolean;
+}
+
+export interface CodeFileNode {
+  path: string;
+  language: 'ts' | 'js' | 'vue' | 'py' | 'java' | 'kt' | 'go' | 'rs' | 'other';
+  imports: string[];
+  resolved_imports: string[];
+  symbols: CodeSymbol[];
+  lines: number;
+}
+
+export interface ConfigArtifactNode {
+  path: string;
+  kind: 'package' | 'python' | 'java' | 'docker' | 'ci' | 'vite' | 'config';
+}
+
+export interface ModuleDependencyEdge {
+  from: string;
+  to: string;
+  count: number;
+}
+
+export interface CodeGraph {
+  generated_at: string;
+  commit: string | null;
+  files: CodeFileNode[];
+  artifacts: ConfigArtifactNode[];
+  module_edges: ModuleDependencyEdge[];
+  cycles: string[][];
 }
 
 export interface ModuleTree {
@@ -172,17 +211,90 @@ export interface ModuleTree {
   commit: string | null;
   profiles: ProfileName[];
   modules: ModuleNode[];
+  cycles?: string[][];
+  generation_waves?: string[][];
+  artifacts?: ConfigArtifactNode[];
 }
+
+export type ClaimStatus = 'verified' | 'relocated' | 'stale' | 'unstamped';
 
 export interface ClaimEntry {
   statement: string;
   source: string;
+  symbol?: string;
+  snippet_hash?: string;
+}
+
+export interface ClaimDriftEntry {
+  page: string;
+  sidecar: string;
+  statement: string;
+  source: string;
+  symbol?: string;
+  status: ClaimStatus;
+  new_source?: string;
+  reason?: string;
 }
 
 export interface ClaimsSidecar {
   page: string;
   commit: string | null;
   claims: ClaimEntry[];
+}
+
+export interface WikiGraphNode {
+  id: string;
+  path: string;
+  type: WikiPageType;
+  title: string;
+  description: string;
+  scope: string | null;
+  sources: string[];
+  prose_links: string[];
+  backlinks: string[];
+  code_depends_on: string[];
+  code_depended_by: string[];
+  governed_by_artifacts: string[];
+}
+
+export type WikiGraphEdgeKind = 'prose_link' | 'code_dependency' | 'artifact_governance';
+
+export interface WikiGraphEdge {
+  from: string;
+  to: string;
+  kind: WikiGraphEdgeKind;
+  weight?: number;
+}
+
+export interface WikiGraph {
+  generated_at: string;
+  commit: string | null;
+  nodes: WikiGraphNode[];
+  edges: WikiGraphEdge[];
+}
+
+export interface WikiPageJob {
+  id: string;
+  page: string;
+  kind: 'leaf' | 'parent_overview' | 'architecture' | 'synthesis';
+  wave: number;
+  depends_on: string[];
+  files: string[];
+  stale_claims: ClaimDriftEntry[];
+  status: 'pending' | 'done';
+}
+
+export interface WikiRunState {
+  version: number;
+  mode: 'init' | 'update';
+  status: 'in_progress' | 'completed';
+  base_commit: string | null;
+  since_ref: string | null;
+  started_at: string;
+  updated_at: string;
+  completed_at?: string | null;
+  waves: string[][];
+  jobs: WikiPageJob[];
 }
 
 export interface ManifestEntry {

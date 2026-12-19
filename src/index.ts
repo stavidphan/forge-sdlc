@@ -9,4 +9,8 @@ export * from './core/registry.js';
 export * from './core/state.js';
 export * from './core/gates.js';
 export * from './core/wiki.js';
+export * from './core/analyzer.js';
+export * from './core/claims.js';
+export * from './core/graph.js';
+export * from './core/retrieval.js';
 export * from './core/installer.js';

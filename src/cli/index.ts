@@ -26,10 +26,15 @@ import { checkGate } from '../core/gates.js';
 import {
   checkWikiBoundary,
   findAffectedWikiPages,
+  finishWikiRun,
   generateWikiIndexes,
   lintWiki,
+  planWikiRun,
   scanProjectForWiki,
 } from '../core/wiki.js';
+import { evaluateAllClaims, relocateClaims, stampAllClaims } from '../core/claims.js';
+import { queryWikiGraph, readWikiPage, searchWiki } from '../core/retrieval.js';
+import type { WikiPageType } from '../core/types.js';
 
 const program = new Command();
 
@@ -367,37 +372,121 @@ changeCmd
   });
 
 // ── wiki ─────────────────────────────────────────────────────────────────────
-const wikiCmd = program.command('wiki').description('Wiki scanning, deterministic indexing, linting, and diffing');
+const wikiCmd = program.command('wiki').description('Wiki scanning, indexing, grounded claims, retrieval, and durable queue');
 
 wikiCmd
   .command('scan')
-  .description('Scan codebase, detect stack profiles, and generate wiki/current/module_tree.json')
+  .description('Scan codebase (static imports/symbols + artifacts), build code_graph.json and topo module_tree.json')
   .option('--cwd <dir>', 'Target project directory', process.cwd())
   .action((opts) => {
     const tree = scanProjectForWiki(opts.cwd as string);
     console.log(
-      `Scanned repository: profiles=[${tree.profiles.join(', ')}], top-level modules=${tree.modules.length}`,
+      `Scanned repository: profiles=[${tree.profiles.join(', ')}], top-level modules=${tree.modules.length}, waves=${tree.generation_waves?.length ?? 0}, cycles=${tree.cycles?.length ?? 0}, artifacts=${tree.artifacts?.length ?? 0}`,
     );
-    console.log(`Wrote wiki/current/module_tree.json`);
+    console.log(`Wrote wiki/current/module_tree.json and wiki/current/code_graph.json`);
+  });
+
+wikiCmd
+  .command('plan')
+  .description('Initialize or resume durable wave-ordered wiki job queue (wiki/current/.run.json)')
+  .option('--mode <mode>', 'Plan mode (init | update)', 'init')
+  .option('--since <ref>', 'Git commit/ref to diff against HEAD (update mode)')
+  .option('--reset', 'Discard any in-progress .run.json and replan', false)
+  .option('--json', 'Output JSON', false)
+  .option('--cwd <dir>', 'Target project directory', process.cwd())
+  .action((opts) => {
+    const mode = opts.mode as 'init' | 'update';
+    if (mode !== 'init' && mode !== 'update') {
+      console.error(`Invalid --mode "${mode}". Must be 'init' or 'update'.`);
+      process.exit(1);
+    }
+    const run = planWikiRun(opts.cwd as string, {
+      mode,
+      sinceRef: opts.since as string | undefined,
+      reset: Boolean(opts.reset),
+    });
+    if (opts.json) {
+      console.log(JSON.stringify(run, null, 2));
+      return;
+    }
+    const pending = run.jobs.filter((j) => j.status === 'pending').length;
+    console.log(
+      `Wiki run plan (${run.mode}, status=${run.status}): ${run.jobs.length} job(s), ${pending} pending across ${run.waves.length} wave(s).`,
+    );
+    run.waves.forEach((wave, idx) => {
+      console.log(`  Wave ${idx}: ${wave.join(', ')}`);
+    });
+    console.log(`Saved to wiki/current/.run.json`);
+  });
+
+wikiCmd
+  .command('claims <action>')
+  .description('Manage grounded claims sidecars (stamp | relocate | check)')
+  .option('--json', 'Output JSON', false)
+  .option('--cwd <dir>', 'Target project directory', process.cwd())
+  .action((action: string, opts) => {
+    const cwd = opts.cwd as string;
+    if (action === 'stamp') {
+      const res = stampAllClaims(cwd);
+      if (opts.json) {
+        console.log(JSON.stringify(res, null, 2));
+      } else {
+        console.log(`Stamped ${res.claimsStamped} claim(s) across ${res.sidecarsUpdated} updated sidecar(s).`);
+        for (const err of res.errors) {
+          console.error(`  - ${err.sidecar} (${err.source}): ${err.reason}`);
+        }
+      }
+      if (res.errors.length > 0) process.exit(1);
+    } else if (action === 'relocate') {
+      const res = relocateClaims(cwd);
+      if (opts.json) {
+        console.log(JSON.stringify(res, null, 2));
+      } else {
+        console.log(`Relocated ${res.claimsRelocated} claim(s) across ${res.sidecarsUpdated} sidecar(s).`);
+        for (const r of res.relocated) {
+          console.log(`  - ${r.sidecar}: ${r.source} -> ${r.new_source}`);
+        }
+      }
+    } else if (action === 'check') {
+      const res = evaluateAllClaims(cwd);
+      if (opts.json) {
+        console.log(JSON.stringify(res, null, 2));
+      } else {
+        console.log(
+          `Claims check (${res.total} total): verified=${res.verified.length}, relocated=${res.relocated.length}, stale=${res.stale.length}, unstamped=${res.unstamped.length}`,
+        );
+        for (const r of res.relocated) {
+          console.log(`  [RELOCATED] ${r.sidecar}: ${r.source} -> ${r.new_source}`);
+        }
+        for (const s of res.stale) {
+          console.error(`  [STALE] ${s.sidecar} (${s.source}): ${s.reason ?? 'drifted'}`);
+        }
+      }
+      if (res.stale.length > 0) process.exit(1);
+    } else {
+      console.error(`Unknown claims action "${action}". Must be 'stamp', 'relocate', or 'check'.`);
+      process.exit(1);
+    }
   });
 
 wikiCmd
   .command('index')
-  .description('Deterministically rebuild all wiki/**/index.md files from frontmatter and registry')
+  .description('Deterministically rebuild all wiki/**/index.md files and wiki/current/graph.json')
   .option('--cwd <dir>', 'Target project directory', process.cwd())
   .action((opts) => {
     const files = generateWikiIndexes(opts.cwd as string);
-    console.log(`Generated ${files.length} index.md file(s).`);
+    console.log(`Generated ${files.length} index.md file(s) and wiki/current/graph.json.`);
   });
 
 wikiCmd
   .command('lint')
-  .description('Validate wiki/current/ frontmatter schemas, internal links, and Mermaid syntax')
+  .description('Validate wiki/current/ frontmatter schemas, internal links, Mermaid syntax, and grounded claims')
+  .option('--strict', 'Enforce claims coverage, zero relocated/stale claims, prose cross-links, and diagram coverage', false)
   .option('--cwd <dir>', 'Target project directory', process.cwd())
   .action((opts) => {
-    const res = lintWiki(opts.cwd as string);
+    const res = lintWiki(opts.cwd as string, { strict: Boolean(opts.strict) });
     if (res.ok) {
-      console.log(`OK: Linted ${res.checked} wiki page(s) with 0 issues.`);
+      console.log(`OK: Linted ${res.checked} wiki page(s)${opts.strict ? ' (strict)' : ''} with 0 issues.`);
       return;
     }
     console.error(`FAILED: ${res.issues.length} wiki lint issue(s):`);
@@ -408,12 +497,42 @@ wikiCmd
   });
 
 wikiCmd
+  .command('finish')
+  .description('Fail-closed finalizer: relocate & stamp claims, rebuild index/graph, run strict lint & boundary check, seal .run.json')
+  .option('--cwd <dir>', 'Target project directory', process.cwd())
+  .action((opts) => {
+    const res = finishWikiRun(opts.cwd as string);
+    console.log(
+      `Wiki finish: relocated=${res.relocated}, stamped=${res.stamped}, linted=${res.checked}`,
+    );
+    if (res.ok) {
+      console.log(`OK: Wiki finalized with 0 issues.`);
+      return;
+    }
+    for (const e of res.stampErrors) {
+      console.error(`  [STAMP ERROR] ${e.sidecar} (${e.source}): ${e.reason}`);
+    }
+    for (const i of res.issues) {
+      console.error(`  [LINT] ${i.file}: ${i.message}`);
+    }
+    for (const v of res.boundaryViolations) {
+      console.error(`  [BOUNDARY] ${v}`);
+    }
+    process.exit(1);
+  });
+
+wikiCmd
   .command('diff')
-  .description('List wiki/current/ pages affected by recent code changes')
+  .description('List wiki/current/ pages and stale/relocated claims affected by recent code changes')
   .option('--since <ref>', 'Git commit/ref to diff against HEAD')
+  .option('--json', 'Output JSON', false)
   .option('--cwd <dir>', 'Target project directory', process.cwd())
   .action((opts) => {
     const res = findAffectedWikiPages(opts.cwd as string, opts.since as string | undefined);
+    if (opts.json) {
+      console.log(JSON.stringify(res, null, 2));
+      return;
+    }
     for (const w of res.warnings) console.warn(`Warning: ${w}`);
     console.log(`Since ref: ${res.sinceRef ?? '(working tree / mtime)'}`);
     console.log(`Changed source files (${res.changedFiles.length}):`);
@@ -422,11 +541,107 @@ wikiCmd
       console.log(`Deleted/renamed files (${res.deletedFiles.length}):`);
       for (const f of res.deletedFiles) console.log(`  - ${f}`);
     }
+    if (res.relocatedClaims.length > 0) {
+      console.log(`Relocated claims (${res.relocatedClaims.length}) — run 'forge wiki claims relocate':`);
+      for (const r of res.relocatedClaims) console.log(`  - ${r.sidecar}: ${r.source} -> ${r.new_source}`);
+    }
+    if (res.staleClaims.length > 0) {
+      console.log(`Stale claims (${res.staleClaims.length}):`);
+      for (const s of res.staleClaims) console.log(`  - ${s.page} (${s.source}): ${s.reason ?? 'drifted'}`);
+    }
     console.log(`Affected wiki pages (${res.affectedPages.length}):`);
     for (const p of res.affectedPages) console.log(`  - ${p}`);
     if (res.unmappedChangedFiles.length > 0) {
       console.log(`Unmapped changed code files (${res.unmappedChangedFiles.length}) — consider running 'forge wiki scan':`);
       for (const f of res.unmappedChangedFiles) console.log(`  - ${f}`);
+    }
+  });
+
+wikiCmd
+  .command('search <query>')
+  .description('Local BM25 search across wiki pages, headings, claims, source paths, and code symbols')
+  .option('--type <type>', 'Filter by wiki page type (overview|architecture|module|workflow|runbook|glossary)')
+  .option('--scope <scope>', 'Filter by scope')
+  .option('--limit <n>', 'Max results', '8')
+  .option('--json', 'Output JSON', false)
+  .option('--cwd <dir>', 'Target project directory', process.cwd())
+  .action((query: string, opts) => {
+    const hits = searchWiki(opts.cwd as string, query, {
+      type: opts.type as WikiPageType | undefined,
+      scope: opts.scope as string | undefined,
+      limit: parseInt(opts.limit as string, 10) || 8,
+    });
+    if (opts.json) {
+      console.log(JSON.stringify(hits, null, 2));
+      return;
+    }
+    if (hits.length === 0) {
+      console.log(`No wiki matches found for "${query}".`);
+      return;
+    }
+    console.log(`Found ${hits.length} match(es) for "${query}":`);
+    for (const h of hits) {
+      const anchor = h.sectionAnchor ? `#${h.sectionAnchor}` : '';
+      console.log(`  [${h.score}] ${h.title} (${h.id}) — ${h.page}${anchor}`);
+      if (h.matchedSymbols.length > 0) console.log(`      symbols: ${h.matchedSymbols.join(', ')}`);
+      if (h.snippet) console.log(`      ${h.snippet}`);
+    }
+  });
+
+wikiCmd
+  .command('read <idOrPath>')
+  .description('Read a wiki page (or specific --section) with optional live grounded claim verification')
+  .option('--section <heading>', 'Return only the matching section heading')
+  .option('--with-claims', 'Attach live drift status for each claim on the page', false)
+  .option('--json', 'Output JSON', false)
+  .option('--cwd <dir>', 'Target project directory', process.cwd())
+  .action((idOrPath: string, opts) => {
+    const res = readWikiPage(opts.cwd as string, idOrPath, {
+      section: opts.section as string | undefined,
+      withClaims: Boolean(opts.withClaims),
+    });
+    if (opts.json) {
+      console.log(JSON.stringify(res, null, 2));
+      return;
+    }
+    console.log(`# [${res.id}] ${res.page}${res.section ? ` — ${res.section}` : ''}`);
+    console.log('');
+    console.log(res.content);
+    if (res.claims && res.claims.length > 0) {
+      console.log('\n## Grounded Claims');
+      for (const c of res.claims) {
+        console.log(`- [${c.status.toUpperCase()}] (${c.source}) ${c.statement}`);
+      }
+    }
+  });
+
+wikiCmd
+  .command('graph')
+  .description('Inspect wiki/current/graph.json knowledge & dependency graph')
+  .option('--page <idOrPath>', 'Show 1-hop links/backlinks/dependencies for a specific page')
+  .option('--json', 'Output JSON', false)
+  .option('--cwd <dir>', 'Target project directory', process.cwd())
+  .action((opts) => {
+    const res = queryWikiGraph(opts.cwd as string, opts.page as string | undefined);
+    if (opts.json) {
+      console.log(JSON.stringify(res, null, 2));
+      return;
+    }
+    if (res.node) {
+      const n = res.node;
+      console.log(`Node: ${n.id} (${n.path}) [${n.type}]`);
+      console.log(`  prose_links:           ${n.prose_links.join(', ') || '(none)'}`);
+      console.log(`  backlinks:             ${n.backlinks.join(', ') || '(none)'}`);
+      console.log(`  code_depends_on:       ${n.code_depends_on.join(', ') || '(none)'}`);
+      console.log(`  code_depended_by:      ${n.code_depended_by.join(', ') || '(none)'}`);
+      console.log(`  governed_by_artifacts: ${n.governed_by_artifacts.join(', ') || '(none)'}`);
+      return;
+    }
+    console.log(`Wiki graph: ${res.totalNodes} node(s), ${res.totalEdges} edge(s).`);
+    for (const n of res.nodes ?? []) {
+      console.log(
+        `  - ${n.id} (${n.type}): links=${n.prose_links.length}, backlinks=${n.backlinks.length}, deps=${n.code_depends_on.length}`,
+      );
     }
   });
 

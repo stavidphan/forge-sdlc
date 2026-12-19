@@ -1,0 +1,32 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://forge-sdlc.local/schemas/claims.schema.json",
+  "title": "Forge Wiki Grounded Claims Sidecar",
+  "type": "object",
+  "required": ["page", "claims"],
+  "properties": {
+    "page": { "type": "string", "minLength": 1 },
+    "commit": { "type": ["string", "null"] },
+    "claims": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["statement", "source"],
+        "properties": {
+          "statement": { "type": "string", "minLength": 3 },
+          "source": {
+            "type": "string",
+            "pattern": "^[^#]+(?:#L\\d+(?:-L?\\d+)?)?$"
+          },
+          "symbol": { "type": "string", "minLength": 1 },
+          "snippet_hash": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{16}$"
+          }
+        },
+        "additionalProperties": false
+      }
+    }
+  },
+  "additionalProperties": false
+}
